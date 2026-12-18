@@ -1,6 +1,8 @@
-target_mb = 7.5              # size the output must fit under (MB, > 0)
-min_audio_kbps = 48          # lowest audio bitrate the script may drop to (clamped to 8–128)
-favor = "video"              # "video": cut audio before dropping resolution
-                             # "audio": keep audio, drop resolution first
-stage4_min_audio_kbps = 96   # 480p last-resort audio rate when favor = "video"
-stage4_max_audio_kbps = 128  # 480p last-resort audio rate when favor = "audio"
+target_mb = 9.5          # Discord-friendly under 10 MiB
+favor = "balanced"       # "video" | "balanced" | "audio"
+codec = "h264"           # "h264" | "h265"
+preset = "slow"          # encoder preset
+min_audio_kbps = 48      # lowest audio tier (drops to mono at <=48k)
+audio_tracks = "mix"     # "mix" (OBS game+mic) or "first" (movies/clips)
+max_height = 1080        # optional resolution ceiling
+max_fps = 60.0
