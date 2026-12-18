@@ -2,19 +2,19 @@
 """Compress a video to fit reliably under a target file size (two-pass H.264/H.265 + AAC).
 
 Usage:
-    python compress_video.py <input_file> [-o OUTPUT] [-s MB] [--favor balanced|video|audio] [--dry-run]
+    python main.py <input_file> [-o OUTPUT] [-s MB] [--favor balanced|video|audio] [--dry-run]
 
-Given a target file size and video duration, this tool computes a net bitrate
-budget (accounting for MP4 container overhead) and evaluates a Pareto-pruned
+Given a target file size and video duration, this tool evaluates a Pareto-pruned
 quality ladder over (resolution, fps, audio) combinations:
 
   1. Each candidate's minimum viable video bitrate is estimated from actual
-     output pixel area, frame rate, and codec efficiency.
+     output pixel area, frame rate, and codec efficiency, plus per-frame MP4
+     container overhead.
   2. Candidates are ordered by perceptual quality loss (weighted by `favor`),
      and strictly dominated rungs are pruned.
   3. The first feasible rung is encoded in two passes. If the result overshoots
-     the target size, Pass 2 is re-run at a lower bitrate (reusing Pass 1 stats)
-     or stepped down the ladder if bitrate drops below the rung's quality floor.
+     the target size, excess bytes are converted into an exact bitrate reduction
+     (reusing Pass 1 stats when geometry is unchanged) or stepped down the ladder.
 
 Optional defaults live in compress_config.toml (current directory first, then
 beside this script). CLI flags override config values.
@@ -61,7 +61,7 @@ MP4_COPY_AUDIO_CODECS = frozenset({"aac", "mp3"})
 MIN_AUDIO_KBPS = 16
 MAX_AUDIO_FLOOR_KBPS = 128
 MAX_AAC_ENCODE_KBPS = 192
-MIN_USABLE_VIDEO_KBPS = 64
+MIN_USABLE_VIDEO_KBPS = 32
 
 # Perceptual video demand model:
 #   floor_kbps = codec.base_720p30_kbps * (area / (1280*720))^0.85 * (fps / 30)^0.55
@@ -79,10 +79,11 @@ AUDIO_WEIGHTS: dict[str, float] = {
     "audio": 2.20,
 }
 
-# Container overhead model & retry policy.
+# Per-frame MP4 container overhead model & retry policy.
 MP4_FIXED_OVERHEAD_BYTES = 32_768
-MP4_BYTES_PER_SECOND = 350
-MP4_SAFETY_MARGIN = 0.02
+MP4_BYTES_PER_VIDEO_FRAME = 20.0   # stsz/ctts/stts/stco + NAL muxing overhead
+MP4_BYTES_PER_AUDIO_SEC = 550.0    # ~47 AAC frames/s sample-table overhead
+MP4_SAFETY_MARGIN = 0.02           # 2% rate-control drift headroom
 MAX_SIZE_RETRIES = 3
 RETRY_SAFETY_FACTOR = 0.965
 
@@ -269,7 +270,7 @@ def scan_audio_packet_kbps(path: Path, duration: float) -> dict[int, int]:
         if "stream_index" in pkt and "size" in pkt:
             bytes_per_stream[int(pkt["stream_index"])] += int(pkt["size"])
     return {
-        idx: max(MIN_AUDIO_KBPS, round(total * 8 / duration / 1000))
+        idx: max(1, round(total * 8 / duration / 1000))
         for idx, total in bytes_per_stream.items()
     }
 
@@ -365,6 +366,7 @@ class Rung:
     fps: float
     audio: AudioOption
     min_video_kbps: int
+    overhead_kbps: float
     penalty: float
     is_floor: bool = False
 
@@ -373,8 +375,8 @@ class Rung:
         return min(self.width, self.height)
 
     @property
-    def min_total_kbps(self) -> int:
-        return self.min_video_kbps + self.audio.kbps
+    def min_gross_kbps(self) -> float:
+        return self.min_video_kbps + self.audio.kbps + self.overhead_kbps
 
 
 @dataclass(frozen=True)
@@ -387,16 +389,14 @@ class Plan:
         return self.video_kbps + self.rung.audio.kbps
 
 
-def net_budget_kbps(target_bytes: int, duration: float) -> float:
-    overhead = (
+def estimate_overhead_kbps(target_bytes: int, duration: float, fps: float, has_audio: bool) -> float:
+    overhead_bytes = (
         MP4_FIXED_OVERHEAD_BYTES
-        + int(duration * MP4_BYTES_PER_SECOND)
-        + int(target_bytes * MP4_SAFETY_MARGIN)
+        + duration * fps * MP4_BYTES_PER_VIDEO_FRAME
+        + (duration * MP4_BYTES_PER_AUDIO_SEC if has_audio else 0.0)
+        + target_bytes * MP4_SAFETY_MARGIN
     )
-    usable_bytes = target_bytes - overhead
-    if usable_bytes <= 0:
-        return 0.0
-    return usable_bytes * 8.0 / duration / 1000.0
+    return overhead_bytes * 8.0 / duration / 1000.0
 
 
 def scaled_dimensions(src: SourceInfo, target_short: int) -> tuple[int, int]:
@@ -437,16 +437,22 @@ def resolution_candidates(src: SourceInfo, cfg: Config) -> list[int]:
 def fps_candidates(src: SourceInfo, cfg: Config, short_side: int) -> list[tuple[float, float]]:
     """Return (out_fps, extra_penalty) pairs using clean integer halving to avoid judder."""
     base_fps = min(src.fps, cfg.max_fps)
-    options: list[tuple[float, float]] = [(base_fps, 0.0)]
+    # Never keep >35fps at tiny resolutions (<=360p): halving fps saves container
+    # overhead and doubles bits-per-frame where bitrate is already starved.
+    max_for_res = 35.0 if short_side <= 360 else base_fps
 
     cur = base_fps
+    while cur > max_for_res:
+        cur /= 2.0
+
+    options: list[tuple[float, float]] = [(cur, 0.0)]
     while cur > 35.0:
         cur /= 2.0
         options.append((cur, 0.0))
 
-    # Extreme squeeze fallback: allow ~15fps only at low resolutions.
-    if short_side <= 360 and cur >= 24.0:
-        options.append((cur / 2.0, 0.45))
+    # Extreme squeeze fallback: allow ~15fps at <=480p.
+    if short_side <= 480 and cur >= 24.0:
+        options.append((cur / 2.0, 0.35))
 
     return options
 
@@ -500,7 +506,7 @@ def audio_candidates(src: SourceInfo, cfg: Config) -> list[AudioOption]:
     return sorted(by_key.values(), key=lambda o: (o.penalty, -o.kbps))
 
 
-def build_ladder(src: SourceInfo, cfg: Config) -> list[Rung]:
+def build_ladder(src: SourceInfo, cfg: Config, target_bytes: int) -> list[Rung]:
     """Generate all (resolution, fps, audio) rungs, ranked by quality and Pareto-pruned."""
     codec = CODECS[cfg.codec]
     ref_short = min(src.short_side, cfg.max_height)
@@ -519,21 +525,22 @@ def build_ladder(src: SourceInfo, cfg: Config) -> list[Rung]:
             min_v = min_video_kbps_for(out_w, out_h, out_fps, src, codec)
 
             for audio in audio_opts:
+                ovhd = estimate_overhead_kbps(target_bytes, src.duration, out_fps, audio.kbps > 0)
                 total_pen = res_pen + fps_pen + audio_weight * audio.penalty
-                raw_rungs.append(Rung(out_w, out_h, out_fps, audio, min_v, total_pen))
+                raw_rungs.append(Rung(out_w, out_h, out_fps, audio, min_v, ovhd, total_pen))
 
-    # Best quality first; ties prefer lower required bitrate.
-    raw_rungs.sort(key=lambda r: (r.penalty, r.min_total_kbps, -(r.width * r.height)))
+    # Best quality first; ties prefer lower required gross bitrate.
+    raw_rungs.sort(key=lambda r: (r.penalty, r.min_gross_kbps, -(r.width * r.height)))
 
-    # Pareto-prune: discard any rung that is both worse quality AND needs >= bitrate.
+    # Pareto-prune: discard any rung that is both worse quality AND needs >= gross bitrate.
     pruned: list[Rung] = []
     lowest_req = math.inf
     for rung in raw_rungs:
-        if rung.min_total_kbps < lowest_req:
+        if rung.min_gross_kbps < lowest_req:
             pruned.append(rung)
-            lowest_req = rung.min_total_kbps
+            lowest_req = rung.min_gross_kbps
 
-    # Append a hard-floor last-resort rung if the lowest quality rung still has headroom above 64k.
+    # Append a hard-floor last-resort rung if the lowest rung still has headroom above the floor.
     if pruned and pruned[-1].min_video_kbps > MIN_USABLE_VIDEO_KBPS:
         last = pruned[-1]
         pruned.append(dataclasses.replace(
@@ -543,17 +550,20 @@ def build_ladder(src: SourceInfo, cfg: Config) -> list[Rung]:
     return pruned
 
 
-def select_plan(ladder: list[Rung], budget_kbps: float) -> Plan:
-    for rung in ladder:
-        video_kbps = int(budget_kbps - rung.audio.kbps)
+def select_plan(
+    ladder: list[Rung], gross_budget_kbps: float, extra_overhead_kbps: float = 0.0
+) -> tuple[Plan, int]:
+    for idx, rung in enumerate(ladder):
+        video_kbps = int(gross_budget_kbps - rung.overhead_kbps - rung.audio.kbps - extra_overhead_kbps)
         if video_kbps >= rung.min_video_kbps:
-            return Plan(rung=rung, video_kbps=video_kbps)
+            return Plan(rung=rung, video_kbps=video_kbps), idx
 
-    lowest_audio = ladder[-1].audio.kbps if ladder else 0
-    avail = max(0, int(budget_kbps - lowest_audio))
+    last = ladder[-1]
+    avail = max(0, int(gross_budget_kbps - last.overhead_kbps - last.audio.kbps - extra_overhead_kbps))
     raise CompressionError(
-        f"Budget leaves only {avail} kbps for video (minimum usable is {MIN_USABLE_VIDEO_KBPS} kbps). "
-        "Increase target size, lower --min-audio, or trim the clip."
+        f"Budget leaves only {avail} kbps for video after container overhead "
+        f"(minimum usable is {MIN_USABLE_VIDEO_KBPS} kbps). "
+        "Increase target size, lower --min-audio, use --codec h265, or trim the clip."
     )
 
 
@@ -691,34 +701,57 @@ def encode_plan(
 
 
 def next_retry_plan(
-    current: Plan, actual_bytes: int, target_bytes: int, ladder: list[Rung]
-) -> tuple[Plan, bool]:
-    """Return (new_plan, can_reuse_pass1) after an overshoot."""
-    new_total_kbps = current.total_kbps * (target_bytes / actual_bytes) * RETRY_SAFETY_FACTOR
-    new_video = int(new_total_kbps) - current.rung.audio.kbps
+    current: Plan,
+    actual_bytes: int,
+    target_bytes: int,
+    duration: float,
+    ladder: list[Rung],
+    current_idx: int,
+    extra_overhead_kbps: float,
+) -> tuple[Plan, int, float, bool]:
+    """Return (new_plan, new_idx, new_extra_overhead_kbps, can_reuse_pass1)."""
+    target_with_margin = target_bytes * RETRY_SAFETY_FACTOR
+    overshoot_kbps = max(1.0, (actual_bytes - target_with_margin) * 8.0 / duration / 1000.0)
+    new_extra = extra_overhead_kbps + overshoot_kbps
+    gross_budget = target_bytes * 8.0 / duration / 1000.0
 
-    # If the lowered bitrate still clears this rung's floor, keep geometry and reuse Pass 1.
+    # First try staying on the current rung (reusing Pass 1 stats).
+    new_video = int(gross_budget - current.rung.overhead_kbps - current.rung.audio.kbps - new_extra)
     if new_video >= current.rung.min_video_kbps:
-        return Plan(rung=current.rung, video_kbps=new_video), True
+        return Plan(rung=current.rung, video_kbps=new_video), current_idx, new_extra, True
 
-    # Otherwise, step down the ladder rather than starving the current resolution.
-    stepped = select_plan(ladder, new_total_kbps)
-    same_video_stream = (
-        stepped.rung.width == current.rung.width
-        and stepped.rung.height == current.rung.height
-        and math.isclose(stepped.rung.fps, current.rung.fps, rel_tol=1e-3)
+    # Step strictly downward in the ladder without ever increasing FPS.
+    for idx in range(current_idx + 1, len(ladder)):
+        rung = ladder[idx]
+        if rung.fps > current.rung.fps + 0.5:
+            continue
+        vid = int(gross_budget - rung.overhead_kbps - rung.audio.kbps - new_extra)
+        if vid >= rung.min_video_kbps:
+            same_video = (
+                rung.width == current.rung.width
+                and rung.height == current.rung.height
+                and math.isclose(rung.fps, current.rung.fps, rel_tol=1e-3)
+            )
+            return Plan(rung=rung, video_kbps=vid), idx, new_extra, same_video
+
+    # Final fallback on the current rung down to the absolute usable floor.
+    if new_video >= MIN_USABLE_VIDEO_KBPS:
+        return Plan(rung=current.rung, video_kbps=new_video), current_idx, new_extra, True
+
+    raise CompressionError(
+        f"Could not fit within {target_bytes / BYTES_PER_MIB:g} MiB "
+        f"(would leave only {max(0, new_video)} kbps for video)."
     )
-    return stepped, same_video_stream
 
 
 # --------------------------------------------------------------------------- #
 # Reporting & Orchestration
 # --------------------------------------------------------------------------- #
 
-def print_ladder(ladder: list[Rung], budget_kbps: float, chosen: Plan | None) -> None:
-    print("\nComputed Pareto Ladder (best quality -> lowest bitrate):")
-    print(f"  {'Resolution':<12} {'FPS':>6} {'Audio':<16} {'MinVid':>8} {'MinTot':>8} {'Pen':>6}  Status")
-    print("  " + "-" * 72)
+def print_ladder(ladder: list[Rung], gross_budget_kbps: float, chosen: Plan | None) -> None:
+    print("\nComputed Pareto Ladder (best quality -> lowest gross bitrate):")
+    print(f"  {'Resolution':<12} {'FPS':>5} {'Audio':<14} {'MinVid':>7} {'OvHd':>6} {'MinTot':>7} {'Pen':>6}  Status")
+    print("  " + "-" * 78)
     for rung in ladder:
         aud = (
             "none" if rung.audio.kbps == 0
@@ -726,14 +759,15 @@ def print_ladder(ladder: list[Rung], budget_kbps: float, chosen: Plan | None) ->
         )
         if chosen and rung == chosen.rung:
             status = f"<-- SELECTED (video {chosen.video_kbps}k)"
-        elif budget_kbps >= rung.min_total_kbps:
+        elif gross_budget_kbps >= rung.min_gross_kbps:
             status = "fits"
         else:
             status = "too tight"
         floor_tag = " [floor]" if rung.is_floor else ""
         print(
-            f"  {f'{rung.width}x{rung.height}':<12} {rung.fps:>6.1f} {aud:<16} "
-            f"{rung.min_video_kbps:>7}k {rung.min_total_kbps:>7}k {rung.penalty:>6.2f}  {status}{floor_tag}"
+            f"  {f'{rung.width}x{rung.height}':<12} {rung.fps:>5.1f} {aud:<14} "
+            f"{rung.min_video_kbps:>6}k {rung.overhead_kbps:>5.1f}k "
+            f"{rung.min_gross_kbps:>6.1f}k {rung.penalty:>6.2f}  {status}{floor_tag}"
         )
 
 
@@ -761,8 +795,8 @@ def compress(
                 print(f"Copied unchanged -> {output_file}")
         return
 
-    budget = net_budget_kbps(limit_bytes, src.duration)
-    ladder = build_ladder(src, cfg)
+    gross_budget = limit_bytes * 8.0 / src.duration / 1000.0
+    ladder = build_ladder(src, cfg, limit_bytes)
 
     if not cfg.quiet or dry_run:
         audio_summary = (
@@ -772,20 +806,19 @@ def compress(
         print(
             f"Source: {src.display_width}x{src.display_height} @ {src.fps:g}fps, "
             f"{src.duration:.1f}s ({src.file_bytes / BYTES_PER_MIB:.2f} MiB), audio {audio_summary}\n"
-            f"Target: {cfg.target_mb:g} MiB | net budget {int(budget)} kbps | "
+            f"Target: {cfg.target_mb:g} MiB (gross {gross_budget:.1f} kbps) | "
             f"favor {cfg.favor} | codec {cfg.codec}"
         )
 
-    plan: Plan | None = None
     try:
-        plan = select_plan(ladder, budget)
+        plan, rung_idx = select_plan(ladder, gross_budget)
     except CompressionError:
         if dry_run:
-            print_ladder(ladder, budget, None)
+            print_ladder(ladder, gross_budget, None)
         raise
 
     if dry_run:
-        print_ladder(ladder, budget, plan)
+        print_ladder(ladder, gross_budget, plan)
         return
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -793,6 +826,7 @@ def compress(
         workdir = Path(scratch)
         partial = workdir / output_file.name
         skip_pass1 = False
+        extra_overhead = 0.0
         size = 0
 
         for attempt in range(MAX_SIZE_RETRIES + 1):
@@ -804,7 +838,9 @@ def compress(
                 print(
                     f"  ! {size / BYTES_PER_MIB:.2f} MiB exceeds {cfg.target_mb:g} MiB target; adjusting..."
                 )
-            plan, skip_pass1 = next_retry_plan(plan, size, limit_bytes, ladder)
+            plan, rung_idx, extra_overhead, skip_pass1 = next_retry_plan(
+                plan, size, limit_bytes, src.duration, ladder, rung_idx, extra_overhead
+            )
 
         os.replace(partial, output_file)
 
@@ -848,7 +884,6 @@ def main(argv: list[str] | None = None) -> int:
             raise CompressionError(f"Required tool(s) not found on PATH: {', '.join(missing)}")
 
         cfg = load_config(args.config)
-        # Apply explicit CLI overrides cleanly.
         for field in (
             "target_mb", "favor", "codec", "preset", "min_audio_kbps",
             "audio_tracks", "max_height", "max_fps",
@@ -860,7 +895,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg.force = True
         if args.quiet:
             cfg.quiet = True
-        cfg.__post_init__()  # re-validate merged config
+        cfg.__post_init__()
 
         output = args.output or args.input_file.with_name(f"{args.input_file.stem}_compressed.mp4")
         compress(args.input_file, output, cfg, dry_run=args.dry_run, explicit_output=args.output is not None)
