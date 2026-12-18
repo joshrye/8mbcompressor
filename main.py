@@ -474,26 +474,28 @@ def audio_candidates(src: SourceInfo, cfg: Config) -> list[AudioOption]:
         if key not in by_key or opt.penalty < by_key[key].penalty:
             by_key[key] = opt
 
-    if can_copy and primary.kbps >= cfg.min_audio_kbps:
+    if can_copy:
+        # Always allow stream-copying an MP4-safe track, even if below min_audio_kbps.
         register(AudioOption(kbps=primary.kbps, channels=primary.channels, copy=True, penalty=0.0))
 
-    # Effective ceiling for AAC transcoding (prevents encoding PCM at 1536 kbps).
     encode_cap = min(src_ref_kbps, MAX_AAC_ENCODE_KBPS)
-    floor = min(cfg.min_audio_kbps, src_ref_kbps)
+    if encode_cap >= MIN_AUDIO_KBPS:
+        floor = max(MIN_AUDIO_KBPS, min(cfg.min_audio_kbps, encode_cap))
 
-    for kbps, tier_ch, base_pen in AUDIO_TRANSCODE_TIERS:
-        if kbps > encode_cap or kbps < floor:
-            continue
-        channels = min(src_channels, tier_ch)
-        pen = base_pen - (0.20 if (tier_ch == 1 and source_is_mono) else 0.0)
-        register(AudioOption(kbps=kbps, channels=channels, copy=False, penalty=max(0.0, pen)))
+        for kbps, tier_ch, base_pen in AUDIO_TRANSCODE_TIERS:
+            if kbps > encode_cap or kbps < floor:
+                continue
+            channels = min(src_channels, tier_ch)
+            pen = base_pen - (0.20 if (tier_ch == 1 and source_is_mono) else 0.0)
+            register(AudioOption(kbps=kbps, channels=channels, copy=False, penalty=max(0.0, pen)))
 
-    # Guarantee the exact user-configured floor exists even if it sits between tiers.
-    floor_ch = 1 if (floor <= 48 or source_is_mono) else min(src_channels, 2)
-    if (floor, floor_ch) not in by_key:
-        # Interpolate penalty cleanly by log-distance from 128k.
-        est_pen = max(0.05, 0.85 * math.log2(max(128 / max(floor, 1), 1.0)) / math.log2(128 / 48))
-        register(AudioOption(kbps=floor, channels=floor_ch, copy=False, penalty=est_pen))
+        floor_ch = 1 if (floor <= 48 or source_is_mono) else min(src_channels, 2)
+        if (floor, floor_ch) not in by_key:
+            est_pen = max(0.05, 0.85 * math.log2(max(128 / floor, 1.0)) / math.log2(128 / 48))
+            register(AudioOption(kbps=floor, channels=floor_ch, copy=False, penalty=est_pen))
+    elif not by_key:
+        # Uncopyable ultra-low-bitrate track (e.g. silent Opus): clamp to encoder floor.
+        register(AudioOption(kbps=MIN_AUDIO_KBPS, channels=1, copy=False, penalty=0.0))
 
     return sorted(by_key.values(), key=lambda o: (o.penalty, -o.kbps))
 
@@ -588,7 +590,7 @@ def build_audio_args(src: SourceInfo, cfg: Config, audio: AudioOption) -> list[s
 def codec_pass_args(codec: CodecSpec, pass_num: int) -> list[str]:
     if codec.name == "h265":
         return ["-x265-params", f"pass={pass_num}:stats=x265_2pass.log:log-level=error"]
-    return ["-pass", str(pass_num), "-passlogfile", "x264_2pass"]
+    return ["-pass:v", str(pass_num), "-passlogfile:v", "x264_2pass"]
 
 
 def run_ffmpeg_pass(
@@ -668,7 +670,7 @@ def encode_plan(
         "-map", "0:v:0",
         "-vf", build_video_filter(src, rung),
         "-c:v", codec.encoder,
-        "-preset", cfg.preset,
+        "-preset:v", cfg.preset,
         "-b:v", f"{plan.video_kbps}k",
         "-pix_fmt", "yuv420p",
         *codec.extra_args,
