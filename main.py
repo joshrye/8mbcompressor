@@ -206,10 +206,12 @@ class SourceInfo:
 
 def run_capture(cmd: list[str]) -> str:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        proc = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace", check=True
+        )
         return proc.stdout
     except subprocess.CalledProcessError as exc:
-        tail = "\n".join(exc.stderr.strip().splitlines()[-12:])
+        tail = "\n".join((exc.stderr or "").strip().splitlines()[-12:])
         raise CompressionError(f"{cmd[0]} failed:\n{tail}") from exc
 
 
@@ -615,7 +617,8 @@ def run_ffmpeg_pass(
             cwd=workdir,
             stdout=subprocess.PIPE,
             stderr=err_file,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         try:
